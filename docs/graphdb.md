@@ -69,6 +69,6 @@ semantic-graph plan definitions/olist/sales.ossie.yaml --tenant olist_dbx --sour
 | `graphdb.yml` | `main` 반영 | 계획 확인 후 게시. 저장소 변수 `GRAPHDB_DEPLOY_ENABLED=true`일 때만 |
 
 GitHub Secrets: `GRAPH_DATABASE_URL`(읽기 전용 토큰의 Databricks 주소), `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`.
-GitHub Variables: `GRAPH_TENANT`, `GRAPH_SOURCE_ID`, `GRAPH_CATALOG`, `GRAPH_SCHEMA`(Databricks Olist는 `olist_dbx`, `databricks`, `olist`, `silver`), `T2S_REF`(설치할 text2sql-plugin 브랜치나 태그, 기본 `main`).
+GitHub Variables: `NEO4J_DATABASE`(AuraDB 데이터베이스 이름. 최근 인스턴스는 `neo4j`가 아니라 인스턴스 ID다), `GRAPH_TENANT`, `GRAPH_SOURCE_ID`, `GRAPH_CATALOG`, `GRAPH_SCHEMA`(Databricks Olist는 `olist_dbx`, `databricks`, `olist`, `silver`), `T2S_REF`(설치할 text2sql-plugin 브랜치나 태그, 기본 `main`).
 
 게시 작업은 정의만 게시합니다. `BUILT_FROM`은 Data Mates 쪽에서 `--lineage`로 게시한 것이 그대로 남습니다.
