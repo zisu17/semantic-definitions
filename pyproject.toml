@@ -4,8 +4,16 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6,<7", "sqlglot>=30,<31", "SQLAlchemy>=2,<3", "neo4j>=5,<7"]
 
+[project.optional-dependencies]
+# Reading physical metadata from a Databricks SQL warehouse (DATABASE_URL=databricks://...).
+databricks = ["databricks-sqlalchemy>=2,<3"]
+
 [project.scripts]
 semantic-graph = "graphdb.cli:main"
+
+[tool.setuptools]
+# Only the publisher is code; definitions/ and scripts/ are data and helpers.
+packages = ["graphdb"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

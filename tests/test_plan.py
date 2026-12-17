@@ -304,3 +304,75 @@ def test_publish_creates_the_bm25_fulltext_index(monkeypatch):
     assert "definition_text IF NOT EXISTS FOR (n:Definition)" in index
     assert "[n.ref, n.name, n.description, n.synonyms]" in index and "'cjk'" in index
     assert queries.index(index) < queries.index("WRITE")  # 스키마 명령은 쓰기 트랜잭션 밖에서 먼저 한다
+
+
+def _lineage_plan(lineage):
+    """현재 정의 + dbt 계보. SQLite 에 Bronze 자리의 원천 테이블 하나를 더 만든다."""
+    engine, inspector = _inspector()
+    with engine.begin() as connection:
+        connection.exec_driver_sql('CREATE TABLE "raw_orders" ("order_id" TEXT, "order_status" TEXT)')
+    try:
+        return build_plan(DEFINITION, tenant="olist", source_id="olist",
+                          inspector=inspect(engine), lineage=lineage)
+    finally:
+        engine.dispose()
+
+
+LINEAGE = {
+    "nodes": [{"id": "raw_orders", "phys": "main.raw_orders"}, {"id": "orders", "phys": "main.orders"}],
+    "modelEdges": [{"from": "raw_orders", "to": "orders"}],
+    "columnEdges": [{"fromId": "raw_orders", "fromCol": "order_status", "toId": "orders",
+                     "toCol": "order_status", "kind": "copy"}],
+}
+
+
+def test_lineage_adds_built_from_without_changing_the_definition():
+    plain, plan = _plan(), _lineage_plan(LINEAGE)
+    assert not plan.diagnostics, plan.diagnostics
+    assert plan.version_id == plain.version_id  # 물리 계보는 정의 버전을 바꾸지 않는다
+    assert plan.physical_lineage and not plain.physical_lineage
+    summary, base = plan.summary(), plain.summary()
+    assert summary["relationships"]["BUILT_FROM"] == 2
+    assert {k: v for k, v in summary["nodes"].items() if k not in ("Table", "Column")} == \
+        {k: v for k, v in base["nodes"].items() if k not in ("Table", "Column")}
+    built = {(plan.nodes[s]["label"], plan.nodes[s]["name"], plan.nodes[t]["name"], tuple(sorted(p.items())))
+             for (s, kind, t, _), p in plan.edges.items() if kind == "BUILT_FROM"}
+    assert ("Table", "orders", "raw_orders", (("via", "orders"),)) in built
+    assert ("Column", "order_status", "order_status", (("transform", False),)) in built
+    orders = next(n for n in plan.nodes.values() if n["label"] == "Table" and n["name"] == "orders")
+    assert orders["dbt_name"] == "orders"
+
+
+def test_lineage_to_an_absent_table_or_column_blocks_publish():
+    lineage = {**LINEAGE, "nodes": LINEAGE["nodes"] + [{"id": "gold", "phys": "main.not_built"}],
+               "columnEdges": LINEAGE["columnEdges"] + [{"fromId": "raw_orders", "fromCol": "renamed",
+                                                           "toId": "orders", "toCol": "order_id"}]}
+    plan = _lineage_plan(lineage)
+    assert any("lineage gold" in d and "not_built" in d for d in plan.diagnostics), plan.diagnostics
+    assert any("absent physical column raw_orders.renamed" in d for d in plan.diagnostics), plan.diagnostics
+    with pytest.raises(ValueError, match="Unresolved graph plan"):
+        publish(plan, uri="bolt://unused", user="unused", password="unused")
+
+
+def test_writer_replaces_built_from_only_with_lineage_and_marks_removed_columns():
+    class Result:
+        def consume(self):
+            pass
+
+    class Tx:
+        def __init__(self):
+            self.queries = []
+
+        def run(self, query, **parameters):
+            self.queries.append(query)
+            return Result()
+
+    plain, with_lineage = Tx(), Tx()
+    _write(plain, _plan())
+    _write(with_lineage, _lineage_plan(LINEAGE))
+    replace = [q for q in with_lineage.queries if "[r:BUILT_FROM]->() DELETE r" in q]
+    create = [i for i, q in enumerate(with_lineage.queries) if "MERGE (a)-[r:BUILT_FROM]" in q]
+    assert len(replace) == 1 and create and with_lineage.queries.index(replace[0]) < min(create)
+    assert not any("BUILT_FROM" in q for q in plain.queries)  # 정의만 게시할 때는 계보를 건드리지 않는다
+    assert sum("SET c.removed_at" in q for q in plain.queries) == 8  # 테이블마다 사라진 컬럼 표시
+    assert all("n.removed_at" in q for q in plain.queries if q.startswith("MERGE (n:Column"))
