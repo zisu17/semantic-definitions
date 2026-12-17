@@ -13,12 +13,17 @@ on:
 jobs:
   publish:
     if: vars.GRAPHDB_DEPLOY_ENABLED == 'true'
-    runs-on: [self-hosted, graphdb-local]
+    # Databricks and Neo4j AuraDB are both reachable from GitHub's runners, so the private
+    # runner that held the local SQLite copy is no longer needed.
+    runs-on: ubuntu-latest
     env:
+      # Databricks: databricks://token:<read-only token>@<host>?http_path=...&catalog=<catalog>&schema=<schema>
       DATABASE_URL: ${{ secrets.GRAPH_DATABASE_URL }}
       NEO4J_URI: ${{ secrets.NEO4J_URI }}
       NEO4J_USER: ${{ secrets.NEO4J_USER }}
       NEO4J_PASSWORD: ${{ secrets.NEO4J_PASSWORD }}
+      GRAPH_TENANT: ${{ vars.GRAPH_TENANT || 'olist' }}
+      GRAPH_SOURCE_ID: ${{ vars.GRAPH_SOURCE_ID || 'olist' }}
       GRAPH_SCHEMA: ${{ vars.GRAPH_SCHEMA || 'main' }}
       GRAPH_CATALOG: ${{ vars.GRAPH_CATALOG || 'main' }}
     steps:
@@ -26,7 +31,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install .
+      - run: python -m pip install ".[databricks]"
       - name: Check connection settings
         run: |
           test -n "$DATABASE_URL"
@@ -36,8 +41,9 @@ jobs:
       - name: Inspect graph plan
         run: |
           semantic-graph plan definitions/olist/sales.ossie.yaml \
-            --tenant olist --source-id olist
+            --tenant "$GRAPH_TENANT" --source-id "$GRAPH_SOURCE_ID"
+      # Definition-only publish: BUILT_FROM edges (dbt lineage) stay as Data Mates last published them.
       - name: Publish active graph
         run: |
           semantic-graph publish definitions/olist/sales.ossie.yaml \
-            --tenant olist --source-id olist
+            --tenant "$GRAPH_TENANT" --source-id "$GRAPH_SOURCE_ID"

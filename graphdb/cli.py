@@ -27,6 +27,8 @@ def main() -> None:
     parser.add_argument("--neo4j-password", default=os.getenv("NEO4J_PASSWORD"))
     parser.add_argument("--neo4j-database", default=os.getenv("NEO4J_DATABASE", "neo4j"))
     parser.add_argument("--allow-partial", action="store_true")
+    parser.add_argument("--lineage", type=Path,
+                        help="dbt lineage JSON (Data Mates GET /api/v1/lineage) to add BUILT_FROM edges")
     args = parser.parse_args()
     if not args.database_url:
         parser.error("DATABASE_URL or --database-url is required for physical lineage")
@@ -34,7 +36,8 @@ def main() -> None:
     try:
         plan = build_plan(args.definition, tenant=args.tenant, source_id=args.source_id,
                           inspector=inspect(engine),
-                          catalog=args.catalog, schema=args.schema)
+                          catalog=args.catalog, schema=args.schema,
+                          lineage=json.loads(args.lineage.read_text(encoding="utf-8")) if args.lineage else None)
     finally:
         engine.dispose()
     print(json.dumps(plan.summary(), ensure_ascii=False, indent=2))

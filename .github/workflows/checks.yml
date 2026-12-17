@@ -1,0 +1,56 @@
+name: Check semantic definitions
+
+# The three checks a definition change must pass before it is merged (docs/graphdb.md).
+on:
+  pull_request:
+    paths:
+      - 'definitions/**'
+      - 'graphdb/**'
+      - 'tests/**'
+      - 'pyproject.toml'
+      - '.github/workflows/checks.yml'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      DEFINITION: definitions/olist/sales.ossie.yaml
+      # Read-only warehouse URL (same secret as the publish job). Without it only the static checks run.
+      DATABASE_URL: ${{ secrets.GRAPH_DATABASE_URL }}
+      DB_SCHEMA: ${{ vars.GRAPH_SCHEMA || 'main' }}
+      GRAPH_TENANT: ${{ vars.GRAPH_TENANT || 'olist' }}
+      GRAPH_SOURCE_ID: ${{ vars.GRAPH_SOURCE_ID || 'olist' }}
+      GRAPH_SCHEMA: ${{ vars.GRAPH_SCHEMA || 'main' }}
+      GRAPH_CATALOG: ${{ vars.GRAPH_CATALOG || 'main' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install publisher and t2s
+        run: |
+          python -m pip install ".[databricks]" pytest \
+            "t2s @ git+https://github.com/zisu17/text2sql-plugin@${{ vars.T2S_REF || 'main' }}"
+      - name: Unit tests
+        run: python -m pytest -q
+      - name: "1. Definition alone (t2s check --static)"
+        run: |
+          t2s check --static "$DEFINITION" | tee static.json
+          python -c "import json,sys; d=json.load(open('static.json')); sys.exit(0 if d['ok'] and not d['problems'] else 1)"
+      - name: "2. Expected metric values on the warehouse (t2s check)"
+        if: env.DATABASE_URL != ''
+        run: |
+          t2s check "$DEFINITION" > values.json
+          python - <<'PY'
+          import json, sys
+          d = json.load(open("values.json"))
+          # Expected-value mismatches and values that could not be computed come back as notes.
+          bad = d["problems"] + [n for n in d["notes"] if "예상" in n]
+          print(json.dumps({"problems": d["problems"], "notes": d["notes"]}, ensure_ascii=False, indent=1))
+          sys.exit(1 if bad or not d["ok"] else 0)
+          PY
+      - name: "3. Graph plan has no diagnostics (semantic-graph plan)"
+        if: env.DATABASE_URL != ''
+        run: |
+          semantic-graph plan "$DEFINITION" --tenant "$GRAPH_TENANT" --source-id "$GRAPH_SOURCE_ID" | tee plan.json
+          python -c "import json,sys; sys.exit(1 if json.load(open('plan.json'))['diagnostics'] else 0)"
