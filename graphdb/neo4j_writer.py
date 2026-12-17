@@ -12,7 +12,7 @@ from .plan import GraphPlan
 
 DEFINITION_LABELS = {"Model", "Dataset", "Field", "Metric"}
 CATALOG_LABELS = {"Table", "Column"}
-RELATIONSHIPS = {"HAS", "DERIVED_FROM", "JOINS", "REFERENCES"}
+RELATIONSHIPS = {"HAS", "DERIVED_FROM", "JOINS", "REFERENCES", "BUILT_FROM"}
 DEFINITION_KEY = ("tenant", "model", "version", "id")
 TABLE_KEY = ("tenant", "source_id", "catalog", "schema", "name")
 COLUMN_KEY = ("tenant", "source_id", "catalog", "schema", "table", "name")
@@ -66,6 +66,7 @@ def _parameters(prefix: str, item: dict[str, Any]) -> dict[str, Any]:
 
 def _write(tx: Any, plan: GraphPlan) -> None:
     now = datetime.now(timezone.utc).isoformat()
+    source_id = next((node["source_id"] for node in plan.nodes.values() if node["label"] == "Table"), "")
     for _, item in sorted(plan.nodes.items()):
         label = item["label"]
         if label not in DEFINITION_LABELS | CATALOG_LABELS:
@@ -80,8 +81,23 @@ def _write(tx: Any, plan: GraphPlan) -> None:
                    **parameters).consume()
         else:
             tx.run(f"MERGE (n:{label} {{{_pattern('n', key)}}}) "
-                   "SET n += $properties REMOVE n:GraphEntity:CatalogEntity, n.uid",
+                   "SET n += $properties REMOVE n:GraphEntity:CatalogEntity, n.uid, n.removed_at",
                    **parameters).consume()
+
+    # A column the warehouse no longer has stays in the graph, marked: impact queries can still name
+    # what used it, and a later publish that finds it again clears the mark (the MERGE above).
+    for table in (node for node in plan.nodes.values() if node["label"] == "Table"):
+        names = [node["name"] for node in plan.nodes.values() if node["label"] == "Column"
+                 and node["schema"] == table["schema"] and node["table"] == table["name"]]
+        tx.run(f"MATCH (t:Table {{{_pattern('t', TABLE_KEY)}}})-[:HAS]->(c:Column) "
+               "WHERE NOT c.name IN $names AND c.removed_at IS NULL SET c.removed_at = datetime($at)",
+               **{f"t_{name}": table[name] for name in TABLE_KEY}, names=names, at=now).consume()
+
+    # dbt lineage replaces this source's BUILT_FROM edges as a whole, so a dropped dependency does not
+    # linger. A definition-only publish (no lineage) leaves them as they are.
+    if plan.physical_lineage:
+        tx.run("MATCH (a:Table|Column {tenant:$tenant, source_id:$source_id})-[r:BUILT_FROM]->() DELETE r",
+               tenant=plan.tenant, source_id=source_id).consume()
 
     for (source, kind, target, _), properties in sorted(plan.edges.items()):
         if kind not in RELATIONSHIPS:
@@ -121,9 +137,6 @@ def _write(tx: Any, plan: GraphPlan) -> None:
     tx.run("CREATE (:CatalogRun {run_id:$run_id, tenant:$tenant, source_id:$source_id, "
            "started_at:datetime($at), finished_at:datetime($at), status:'SUCCESS', "
            "tables_seen:$tables_seen, columns_seen:$columns_seen})",
-           run_id=str(uuid4()), tenant=plan.tenant,
-           source_id=next((node["source_id"] for node in plan.nodes.values()
-                           if node["label"] == "Table"), ""),
-           at=now,
+           run_id=str(uuid4()), tenant=plan.tenant, source_id=source_id, at=now,
            tables_seen=sum(node["label"] == "Table" for node in plan.nodes.values()),
            columns_seen=sum(node["label"] == "Column" for node in plan.nodes.values())).consume()

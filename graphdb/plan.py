@@ -34,6 +34,8 @@ class GraphPlan:
     nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
     edges: dict[tuple[str, str, str, str], dict[str, Any]] = field(default_factory=dict)
     diagnostics: list[str] = field(default_factory=list)
+    # True when dbt lineage was supplied: the writer then replaces this source's BUILT_FROM edges.
+    physical_lineage: bool = False
 
     def node(self, uid: str, label: str, **properties: Any) -> str:
         self.nodes[uid] = {"label": label, "uid": uid, **properties}
@@ -136,8 +138,14 @@ def _column_id(table_uid: str, column: str) -> str:
 
 def build_plan(definition: Path, *, tenant: str, source_id: str, inspector: Any,
                ontology: Path | None = None, mapping: Path | None = None,
-               catalog: str = "main", schema: str = "main") -> GraphPlan:
-    """Build the Model/Dataset/Field/Metric and Table/Column lineage graph."""
+               catalog: str = "main", schema: str = "main",
+               lineage: dict[str, Any] | None = None) -> GraphPlan:
+    """Build the Model/Dataset/Field/Metric and Table/Column lineage graph.
+
+    ``lineage`` is the dbt lineage of the warehouse (Data Mates ``GET /api/v1/lineage``: nodes with a
+    ``schema.table`` phys, modelEdges, columnEdges). It adds Table and Column ``BUILT_FROM`` edges, so a
+    Bronze column reaches the metrics its Silver column feeds. It does not change the definition version.
+    """
     if ontology or mapping:
         raise ValueError("Ontology and mapping are outside this graph design")
     definition = Path(definition)
@@ -152,21 +160,28 @@ def build_plan(definition: Path, *, tenant: str, source_id: str, inspector: Any,
               ossie_version=str(data.get("version", "")), **_text(data))
 
     physical_cache: dict[tuple[str, str], tuple[str, dict[str, tuple[str, str]]]] = {}
+    names_cache: dict[str, tuple[set[str], set[str]]] = {}  # schema -> (tables, views): one lookup each
 
     def physical(table_name: str, table_schema: str = schema) -> tuple[str, dict[str, tuple[str, str]]]:
         key = (table_schema, table_name)
         if key in physical_cache:
             return physical_cache[key]
-        views = set(inspector.get_view_names(schema=table_schema))
-        tables = set(inspector.get_table_names(schema=table_schema))
+        if table_schema not in names_cache:
+            names_cache[table_schema] = (set(inspector.get_table_names(schema=table_schema)),
+                                         set(inspector.get_view_names(schema=table_schema)))
+        tables, views = names_cache[table_schema]
         if table_name not in tables | views:
             raise ValueError(f"Physical table/view absent: {table_schema}.{table_name}")
         table_uid = _table_id(tenant, source_id, catalog, table_schema, table_name)
         pk = inspector.get_pk_constraint(table_name, schema=table_schema).get("constrained_columns") or []
+        try:
+            comment = inspector.get_table_comment(table_name, schema=table_schema).get("text")
+        except NotImplementedError:  # SQLite has no table comments
+            comment = None
         plan.node(table_uid, "Table", tenant=tenant, source_id=source_id, catalog=catalog,
                   schema=table_schema, name=table_name,
                   kind="view" if table_name in views else "table", pk=pk,
-                  fqn_lc=f"{catalog}.{table_schema}.{table_name}".lower())
+                  fqn_lc=f"{catalog}.{table_schema}.{table_name}".lower(), comment=comment)
         columns: dict[str, tuple[str, str]] = {}
         for ordinal, col in enumerate(inspector.get_columns(table_name, schema=table_schema), 1):
             name = col["name"]
@@ -175,7 +190,7 @@ def build_plan(definition: Path, *, tenant: str, source_id: str, inspector: Any,
             plan.node(uid, "Column", tenant=tenant, source_id=source_id, catalog=catalog,
                       schema=table_schema, table=table_name, name=name,
                       raw_type=raw_type, nullable=bool(col.get("nullable", True)),
-                      ordinal=ordinal)
+                      ordinal=ordinal, comment=col.get("comment"))
             plan.edge(table_uid, "HAS", uid)
             columns[name] = (uid, raw_type)
         physical_cache[key] = (table_uid, columns)
@@ -388,4 +403,43 @@ def build_plan(definition: Path, *, tenant: str, source_id: str, inspector: Any,
                       f"{table_name}:{','.join(fk.get('constrained_columns') or [])}",
                       columns=fk.get("constrained_columns") or [],
                       ref_columns=fk.get("referred_columns") or [])
+
+    if lineage is not None:
+        _add_lineage(plan, lineage, physical)
     return plan
+
+
+def _add_lineage(plan: GraphPlan, lineage: dict[str, Any], physical: Any) -> None:
+    """dbt lineage -> ``(Table)-[:BUILT_FROM {via}]->(Table)`` and ``(Column)-[:BUILT_FROM]->(Column)``.
+
+    The edge points from the derived object to what it is built from, like DERIVED_FROM. A table the
+    lineage names but the warehouse lacks (a model not built yet, a renamed column) is a diagnostic, so
+    publish keeps the last graph that matched the warehouse.
+    """
+    plan.physical_lineage = True
+    tables: dict[str, tuple[str, dict[str, tuple[str, str]]]] = {}
+    for node in lineage.get("nodes") or []:
+        table_schema, _, table_name = (node.get("phys") or "").rpartition(".")
+        if not table_schema:
+            plan.diagnostics.append(f"lineage {node.get('id')}: phys must be schema.table")
+            continue
+        try:
+            tables[node["id"]] = physical(table_name, table_schema)
+        except ValueError as error:
+            plan.diagnostics.append(f"lineage {node['id']}: {error}")
+            continue
+        plan.nodes[tables[node["id"]][0]]["dbt_name"] = node["id"]
+    for edge in lineage.get("modelEdges") or []:
+        if edge["from"] in tables and edge["to"] in tables:
+            plan.edge(tables[edge["to"]][0], "BUILT_FROM", tables[edge["from"]][0], via=edge["to"])
+    for edge in lineage.get("columnEdges") or []:
+        if edge["fromId"] not in tables or edge["toId"] not in tables:
+            continue  # already reported with the table
+        source = tables[edge["fromId"]][1].get(edge["fromCol"])
+        target = tables[edge["toId"]][1].get(edge["toCol"])
+        if source is None or target is None:
+            missing = (f"{edge['fromId']}.{edge['fromCol']}" if source is None
+                       else f"{edge['toId']}.{edge['toCol']}")
+            plan.diagnostics.append(f"lineage {edge['toId']}.{edge['toCol']}: absent physical column {missing}")
+            continue
+        plan.edge(target[0], "BUILT_FROM", source[0], transform=edge.get("kind") == "transform")
