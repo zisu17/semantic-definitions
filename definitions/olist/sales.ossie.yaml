@@ -16,7 +16,7 @@
 #   정의 번호: 모델의 nonportable_extensions(TEXT2SQL)의 data.revision. CI 가 매기기 전까지 정의 에이전트가 저장할 때 1 올린다
 # 확장 칸(nonportable_extensions)의 data 는 JSON 문자열이 아니라 YAML 객체로 적는다. 날짜 값은 따옴표로 감싸 문자열로 둔다(날짜 객체는 규격 오류).
 # 날짜 차이는 규격대로 DATEDIFF(day, 시작, 끝)처럼 단위를 따옴표 없이 쓴다.
-# source 의 테이블 이름은 실제로 적재한 DB에 맞춰 바꾼다. 이 샘플은 SQLite 테스트 데이터 기준이라 스키마 없이 적었다(PostgreSQL이면 olist.orders 처럼).
+# source 의 테이블 이름은 스키마 없이 적고, 접속의 기본 스키마에서 찾는다(지금은 Databricks olist 카탈로그의 silver). 다른 DB 에 적재하면 그 DB 에 맞춰 바꾼다(PostgreSQL이면 olist.orders 처럼).
 # 이 머리말 주석은 정의 에이전트가 저장해도 남는다. 본문 안의 주석은 저장할 때 사라진다.
 
 version: 0.3.0.dev0
@@ -28,7 +28,7 @@ ai_context:
 nonportable_extensions:
   - vendor_name: TEXT2SQL
     data:
-      revision: 12
+      revision: 13
       decisions:
       - id: category_quality_improvement
         decider: 카테고리 담당자
@@ -62,7 +62,7 @@ datasets:
     primary_key: [order_id]
     description: >-
       주문 1건이 1행이다. 구매 시각, 결제 승인 시각, 물류사 인계 시각, 고객 수령 시각이 각각 기록된다.
-      SQLite 사본에서 주문 날짜·시각은 YYYY-MM-DD HH:MM:SS 형식의 텍스트다.
+      주문 날짜·시각은 시간대 없는 시각(TIMESTAMP_NTZ)이다.
       최초 주문과 주문 순번은 질문의 상태 조건을 적용한 전체 이력에서 구한 뒤 대상 기간을 고른다.
     fields:
       - name: order_id
@@ -437,7 +437,7 @@ datasets:
       - name: shipping_limit_date
         expression: {sql: shipping_limit_date}
         datatype: DateTime
-        description: 판매자가 상품을 물류사에 넘겨야 하는 기한. SQLite 사본에서는 YYYY-MM-DD HH:MM:SS 형식의 텍스트다
+        description: 판매자가 상품을 물류사에 넘겨야 하는 기한. 시간대 없는 시각(TIMESTAMP_NTZ)이다
         ai_context:
           synonyms: [발송 기한, 출고 기한]
       - name: price
@@ -896,7 +896,7 @@ datasets:
     primary_key: [review_id, order_id]
     description: >-
       주문 리뷰 1건이 1행이다. review_id는 다른 주문에서 반복되므로 (review_id, order_id)가 한 행의 키다.
-      SQLite 사본의 리뷰 발송·응답 시각은 YYYY-MM-DD HH:MM:SS 형식의 텍스트다.
+      리뷰 발송·응답 시각은 시간대 없는 시각(TIMESTAMP_NTZ)이다.
       카테고리별 리뷰는 주문에 같은 카테고리 상품이 여러 개 있어도 리뷰 한 행을 해당 카테고리에서 한 번만 센다.
       주문별 최종 리뷰가 필요한 경우 review_creation_date가 가장 늦은 행을 고르고 날짜가 같으면 review_answer_timestamp로 비교한다.
     fields:
